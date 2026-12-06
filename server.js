@@ -745,6 +745,399 @@ app.get("/api/paystack/callback", (req, res) => {
   `);
 });
 
+// ==================================================
+// KENT STREAM AUTOMATIC TMDB CATALOGUE
+// ==================================================
+
+const TMDB_API_BASE = "https://api.themoviedb.org/3";
+const TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p";
+
+const TMDB_CACHE_TTL = 15 * 60 * 1000;
+const tmdbCache = new Map();
+
+async function tmdbRequest(endpoint, params = {}) {
+  const token = process.env.TMDB_READ_ACCESS_TOKEN;
+
+  if (!token) {
+    const error = new Error("TMDB token is not configured.");
+    error.statusCode = 503;
+    throw error;
+  }
+
+  const url = new URL(`${TMDB_API_BASE}${endpoint}`);
+
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== "") {
+      url.searchParams.set(key, String(value));
+    }
+  }
+
+  const cacheKey = url.toString();
+  const cached = tmdbCache.get(cacheKey);
+
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+
+  const response = await fetch(url, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/json",
+    },
+  });
+
+  if (!response.ok) {
+    const responseText = await response.text();
+
+    console.error("TMDB request failed:", {
+      status: response.status,
+      endpoint,
+      response: responseText.slice(0, 300),
+    });
+
+    const error = new Error(
+      response.status === 401
+        ? "TMDB authentication failed. Check your Render token."
+        : "TMDB catalogue request failed."
+    );
+
+    error.statusCode = response.status === 401 ? 502 : 503;
+    throw error;
+  }
+
+  const data = await response.json();
+
+  tmdbCache.set(cacheKey, {
+    data,
+    expiresAt: Date.now() + TMDB_CACHE_TTL,
+  });
+
+  if (tmdbCache.size > 500) {
+    const firstKey = tmdbCache.keys().next().value;
+    if (firstKey) tmdbCache.delete(firstKey);
+  }
+
+  return data;
+}
+
+function catalogPage(req) {
+  const page = Number.parseInt(req.query.page || "1", 10);
+
+  if (!Number.isInteger(page) || page < 1 || page > 500) {
+    return 1;
+  }
+
+  return page;
+}
+
+function formatCatalogItems(items, forcedType = null) {
+  return (items || [])
+    .filter((item) => {
+      const type = forcedType || item.media_type;
+      return type === "movie" || type === "tv";
+    })
+    .map((item) => {
+      const mediaType =
+        forcedType ||
+        item.media_type ||
+        (item.title ? "movie" : "tv");
+
+      return {
+        tmdb_id: item.id,
+        media_type: mediaType,
+        title: item.title || item.name || "",
+        original_title:
+          item.original_title || item.original_name || "",
+        overview: item.overview || "",
+        poster_url: item.poster_path
+          ? `${TMDB_IMAGE_BASE}/w500${item.poster_path}`
+          : null,
+        backdrop_url: item.backdrop_path
+          ? `${TMDB_IMAGE_BASE}/w1280${item.backdrop_path}`
+          : null,
+        release_date:
+          item.release_date || item.first_air_date || null,
+        rating: item.vote_average ?? null,
+        genre_ids: item.genre_ids || [],
+        vidy_path: mediaType === "movie"
+          ? `/movie/${item.id}`
+          : `/tv/${item.id}/1/1`,
+      };
+    });
+}
+
+function catalogError(res, error, label) {
+  console.error(`${label}:`, error);
+
+  return res.status(error.statusCode || 503).json({
+    success: false,
+    error: error.message || "Catalogue temporarily unavailable.",
+  });
+}
+
+// TRENDING MOVIES AND SERIES
+app.get("/api/catalog/trending", async (req, res) => {
+  try {
+    const window = req.query.window === "day" ? "day" : "week";
+
+    const data = await tmdbRequest(
+      `/trending/all/${window}`,
+      {
+        language: "en-US",
+        page: catalogPage(req),
+      }
+    );
+
+    return res.json({
+      success: true,
+      page: data.page,
+      total_pages: data.total_pages,
+      results: formatCatalogItems(data.results),
+    });
+  } catch (error) {
+    return catalogError(res, error, "Trending error");
+  }
+});
+
+// POPULAR MOVIES
+app.get("/api/catalog/movies/popular", async (req, res) => {
+  try {
+    const data = await tmdbRequest("/movie/popular", {
+      language: "en-US",
+      page: catalogPage(req),
+    });
+
+    return res.json({
+      success: true,
+      page: data.page,
+      total_pages: data.total_pages,
+      results: formatCatalogItems(data.results, "movie"),
+    });
+  } catch (error) {
+    return catalogError(res, error, "Popular movies error");
+  }
+});
+
+// POPULAR TV SERIES
+app.get("/api/catalog/tv/popular", async (req, res) => {
+  try {
+    const data = await tmdbRequest("/tv/popular", {
+      language: "en-US",
+      page: catalogPage(req),
+    });
+
+    return res.json({
+      success: true,
+      page: data.page,
+      total_pages: data.total_pages,
+      results: formatCatalogItems(data.results, "tv"),
+    });
+  } catch (error) {
+    return catalogError(res, error, "Popular TV error");
+  }
+});
+
+// UPCOMING MOVIES
+app.get("/api/catalog/movies/upcoming", async (req, res) => {
+  try {
+    const data = await tmdbRequest("/movie/upcoming", {
+      language: "en-US",
+      page: catalogPage(req),
+    });
+
+    return res.json({
+      success: true,
+      page: data.page,
+      total_pages: data.total_pages,
+      results: formatCatalogItems(data.results, "movie"),
+    });
+  } catch (error) {
+    return catalogError(res, error, "Upcoming movies error");
+  }
+});
+
+// SEARCH MOVIES AND TV
+app.get("/api/catalog/search", async (req, res) => {
+  try {
+    const query = String(req.query.q || "").trim();
+
+    if (!query) {
+      return res.status(400).json({
+        success: false,
+        error: "Enter a movie or series name.",
+      });
+    }
+
+    if (query.length > 150) {
+      return res.status(400).json({
+        success: false,
+        error: "Search text is too long.",
+      });
+    }
+
+    const data = await tmdbRequest("/search/multi", {
+      query,
+      language: "en-US",
+      page: catalogPage(req),
+      include_adult: false,
+    });
+
+    return res.json({
+      success: true,
+      page: data.page,
+      total_pages: data.total_pages,
+      results: formatCatalogItems(data.results),
+    });
+  } catch (error) {
+    return catalogError(res, error, "Search error");
+  }
+});
+
+// MOVIE AND TV GENRES
+app.get("/api/catalog/genres", async (req, res) => {
+  try {
+    const [movies, series] = await Promise.all([
+      tmdbRequest("/genre/movie/list", { language: "en-US" }),
+      tmdbRequest("/genre/tv/list", { language: "en-US" }),
+    ]);
+
+    return res.json({
+      success: true,
+      movies: movies.genres || [],
+      series: series.genres || [],
+    });
+  } catch (error) {
+    return catalogError(res, error, "Genres error");
+  }
+});
+
+// MOVIE DETAILS
+app.get("/api/catalog/movie/:id", async (req, res) => {
+  try {
+    const id = String(req.params.id);
+
+    if (!/^\d+$/.test(id)) {
+      return res.status(400).json({
+        success: false,
+        error: "Valid TMDB movie ID required.",
+      });
+    }
+
+    const data = await tmdbRequest(`/movie/${id}`, {
+      language: "en-US",
+    });
+
+    return res.json({
+      success: true,
+      tmdb_id: data.id,
+      media_type: "movie",
+      title: data.title,
+      overview: data.overview || "",
+      poster_url: data.poster_path
+        ? `${TMDB_IMAGE_BASE}/w500${data.poster_path}`
+        : null,
+      backdrop_url: data.backdrop_path
+        ? `${TMDB_IMAGE_BASE}/w1280${data.backdrop_path}`
+        : null,
+      release_date: data.release_date || null,
+      runtime: data.runtime || null,
+      rating: data.vote_average ?? null,
+      genres: data.genres || [],
+      vidy_path: `/movie/${data.id}`,
+    });
+  } catch (error) {
+    return catalogError(res, error, "Movie details error");
+  }
+});
+
+// TV SERIES DETAILS
+app.get("/api/catalog/tv/:id", async (req, res) => {
+  try {
+    const id = String(req.params.id);
+
+    if (!/^\d+$/.test(id)) {
+      return res.status(400).json({
+        success: false,
+        error: "Valid TMDB TV ID required.",
+      });
+    }
+
+    const data = await tmdbRequest(`/tv/${id}`, {
+      language: "en-US",
+    });
+
+    return res.json({
+      success: true,
+      tmdb_id: data.id,
+      media_type: "tv",
+      title: data.name,
+      overview: data.overview || "",
+      poster_url: data.poster_path
+        ? `${TMDB_IMAGE_BASE}/w500${data.poster_path}`
+        : null,
+      backdrop_url: data.backdrop_path
+        ? `${TMDB_IMAGE_BASE}/w1280${data.backdrop_path}`
+        : null,
+      first_air_date: data.first_air_date || null,
+      rating: data.vote_average ?? null,
+      genres: data.genres || [],
+      seasons: (data.seasons || []).map((season) => ({
+        season_number: season.season_number,
+        name: season.name,
+        episode_count: season.episode_count,
+        poster_url: season.poster_path
+          ? `${TMDB_IMAGE_BASE}/w500${season.poster_path}`
+          : null,
+      })),
+    });
+  } catch (error) {
+    return catalogError(res, error, "TV details error");
+  }
+});
+
+// TV SEASON EPISODES
+app.get("/api/catalog/tv/:id/season/:season", async (req, res) => {
+  try {
+    const id = String(req.params.id);
+    const season = String(req.params.season);
+
+    if (!/^\d+$/.test(id) || !/^\d+$/.test(season)) {
+      return res.status(400).json({
+        success: false,
+        error: "Valid TV ID and season number required.",
+      });
+    }
+
+    const data = await tmdbRequest(
+      `/tv/${id}/season/${season}`,
+      { language: "en-US" }
+    );
+
+    return res.json({
+      success: true,
+      tmdb_id: Number(id),
+      season_number: data.season_number,
+      name: data.name,
+      episodes: (data.episodes || []).map((episode) => ({
+        episode_id: episode.id,
+        episode_number: episode.episode_number,
+        season_number: episode.season_number,
+        name: episode.name,
+        overview: episode.overview || "",
+        still_url: episode.still_path
+          ? `${TMDB_IMAGE_BASE}/w500${episode.still_path}`
+          : null,
+        air_date: episode.air_date || null,
+        rating: episode.vote_average ?? null,
+        vidy_path:
+          `/tv/${id}/${episode.season_number}/${episode.episode_number}`,
+      })),
+    });
+  } catch (error) {
+    return catalogError(res, error, "TV season error");
+  }
+});
+
 // --------------------------------------------------
 // KENT STREAM LIVE TV API
 // --------------------------------------------------
@@ -761,4 +1154,5 @@ app.listen(PORT, "0.0.0.0", () => {
   );
   console.log("Payment gateway: Paystack");
   console.log("Live TV API: connected");
+  console.log("TMDB catalogue: enabled when token is configured");
 });
