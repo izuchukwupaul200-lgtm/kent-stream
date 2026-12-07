@@ -11,18 +11,25 @@ const PRICE = 1200;
 const PRICE_KOBO = PRICE * 100;
 const CURRENCY = "NGN";
 
-// --------------------------------------------------
-// CORS CONFIGURATION
-// --------------------------------------------------
+const BASE_URL = (
+  process.env.RENDER_EXTERNAL_URL ||
+  "https://kent-stream.onrender.com"
+).replace(/\/$/, "");
+
+const CALLBACK_URL =
+  process.env.PAYSTACK_CALLBACK_URL ||
+  `${BASE_URL}/api/paystack/callback`;
+
+const PAYSTACK_API = "https://api.paystack.co";
+const TMDB_API_BASE = "https://api.themoviedb.org/3";
+const TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p";
+const VIDY_BASE_URL = "https://vidy.st";
+const VIDY_PLAYER_COLOR = "E50920";
 
 app.use(cors({
   origin: true,
   methods: ["GET", "POST", "OPTIONS"],
-  allowedHeaders: [
-    "Content-Type",
-    "Authorization",
-    "Accept"
-  ],
+  allowedHeaders: ["Content-Type", "Authorization", "Accept"],
 }));
 
 const supabase = createClient(
@@ -34,6 +41,7 @@ const required = [
   "SUPABASE_URL",
   "SUPABASE_SERVICE_ROLE_KEY",
   "PAYSTACK_SECRET_KEY",
+  "TMDB_READ_ACCESS_TOKEN",
 ];
 
 for (const key of required) {
@@ -46,20 +54,36 @@ if (typeof fetch !== "function") {
   throw new Error("Node.js 18 or newer is required.");
 }
 
-const PAYSTACK_API = "https://api.paystack.co";
+// ==================================================
+// GENERAL HELPERS
+// ==================================================
 
-const BASE_URL = (
-  process.env.RENDER_EXTERNAL_URL ||
-  "https://kent-stream.onrender.com"
-).replace(/\/$/, "");
+function isValidPositiveNumber(value) {
+  return /^\d+$/.test(String(value)) && Number(value) > 0;
+}
 
-const CALLBACK_URL =
-  process.env.PAYSTACK_CALLBACK_URL ||
-  `${BASE_URL}/api/paystack/callback`;
+function getPage(req) {
+  const page = Number.parseInt(req.query.page || "1", 10);
 
-// --------------------------------------------------
+  if (!Number.isInteger(page) || page < 1 || page > 500) {
+    return 1;
+  }
+
+  return page;
+}
+
+function sendError(res, error, label) {
+  console.error(`${label}:`, error);
+
+  return res.status(error.statusCode || 503).json({
+    success: false,
+    error: error.message || "Service temporarily unavailable.",
+  });
+}
+
+// ==================================================
 // AUTHENTICATE KENT USER
-// --------------------------------------------------
+// ==================================================
 
 async function getAuthenticatedUser(req) {
   const authorization = req.headers.authorization || "";
@@ -79,9 +103,9 @@ async function getAuthenticatedUser(req) {
   return data.user;
 }
 
-// --------------------------------------------------
-// PAYSTACK API REQUEST
-// --------------------------------------------------
+// ==================================================
+// PAYSTACK
+// ==================================================
 
 async function paystackRequest(endpoint, options = {}) {
   const response = await fetch(
@@ -97,7 +121,6 @@ async function paystackRequest(endpoint, options = {}) {
   );
 
   const responseText = await response.text();
-
   let result;
 
   try {
@@ -112,39 +135,17 @@ async function paystackRequest(endpoint, options = {}) {
       message: result.message,
     });
 
-    throw new Error(
-      result.message || "Paystack request failed."
-    );
+    throw new Error(result.message || "Paystack request failed.");
   }
 
   return result.data;
 }
 
-// --------------------------------------------------
-// VERIFY PAYSTACK TRANSACTION
-// --------------------------------------------------
-
 async function verifyWithPaystack(reference) {
-  const payment = await paystackRequest(
+  return await paystackRequest(
     `/transaction/verify/${encodeURIComponent(reference)}`
   );
-
-  console.log("PAYSTACK VERIFICATION:", {
-    id: payment.id,
-    reference: payment.reference,
-    status: payment.status,
-    amount: payment.amount,
-    requested_amount: payment.requested_amount,
-    currency: payment.currency,
-    channel: payment.channel,
-  });
-
-  return payment;
 }
-
-// --------------------------------------------------
-// VALIDATE VERIFIED PAYMENT
-// --------------------------------------------------
 
 function validatePaystackPayment(payment, pending) {
   if (!payment || payment.status !== "success") {
@@ -164,9 +165,7 @@ function validatePaystackPayment(payment, pending) {
   );
 
   if (requestedAmount !== PRICE_KOBO) {
-    throw new Error(
-      "Requested payment amount does not match ₦1,200."
-    );
+    throw new Error("Payment amount does not match ₦1,200.");
   }
 
   if (
@@ -191,10 +190,6 @@ function validatePaystackPayment(payment, pending) {
 
   return true;
 }
-
-// --------------------------------------------------
-// ACTIVATE VERIFIED SUBSCRIPTION
-// --------------------------------------------------
 
 async function activateVerifiedPayment(payment, pending) {
   validatePaystackPayment(payment, pending);
@@ -242,32 +237,32 @@ async function activateVerifiedPayment(payment, pending) {
   return true;
 }
 
-// --------------------------------------------------
-// HOME
-// --------------------------------------------------
+// ==================================================
+// HOME AND HEALTH
+// ==================================================
 
 app.get("/", (req, res) => {
   res.json({
     name: "KENT STREAM API",
     payment_gateway: "Paystack",
+    catalogue: "TMDB",
+    playback_provider: "Vidy",
     status: "running",
   });
 });
-
-// --------------------------------------------------
-// HEALTH CHECK
-// --------------------------------------------------
 
 app.get("/health", (req, res) => {
   res.json({
     status: "ok",
     payment_gateway: "Paystack",
+    catalogue: "TMDB",
+    playback_provider: "Vidy",
   });
 });
 
-// --------------------------------------------------
-// INTERNATIONAL DISPLAY PRICING
-// --------------------------------------------------
+// ==================================================
+// INTERNATIONAL PRICING
+// ==================================================
 
 const COUNTRY_CURRENCIES = {
   NG: "NGN",
@@ -312,10 +307,7 @@ async function getExchangeRates() {
 
   const result = await response.json();
 
-  if (
-    result.result !== "success" ||
-    !result.rates
-  ) {
+  if (result.result !== "success" || !result.rates) {
     throw new Error("Invalid exchange-rate response.");
   }
 
@@ -356,14 +348,11 @@ app.get("/api/pricing", async (req, res) => {
 
     const amount = PRICE * rate;
 
-    const formatted = new Intl.NumberFormat(
-      "en",
-      {
-        style: "currency",
-        currency: displayCurrency,
-        maximumFractionDigits: 2,
-      }
-    ).format(amount);
+    const formatted = new Intl.NumberFormat("en", {
+      style: "currency",
+      currency: displayCurrency,
+      maximumFractionDigits: 2,
+    }).format(amount);
 
     return res.json({
       country,
@@ -386,9 +375,9 @@ app.get("/api/pricing", async (req, res) => {
   }
 });
 
-// --------------------------------------------------
+// ==================================================
 // PREPARE PAYSTACK PAYMENT
-// --------------------------------------------------
+// ==================================================
 
 app.post(
   "/api/paystack/prepare",
@@ -424,10 +413,7 @@ app.post(
         });
 
       if (insertError) {
-        console.error(
-          "Pending payment creation error:",
-          insertError
-        );
+        console.error("Pending payment creation error:", insertError);
 
         return res.status(500).json({
           error: "Unable to prepare payment.",
@@ -470,9 +456,9 @@ app.post(
   }
 );
 
-// --------------------------------------------------
+// ==================================================
 // VERIFY PAYSTACK PAYMENT
-// --------------------------------------------------
+// ==================================================
 
 app.post(
   "/api/paystack/verify",
@@ -489,10 +475,7 @@ app.post(
 
       const reference = req.body?.reference;
 
-      if (
-        typeof reference !== "string" ||
-        !reference.trim()
-      ) {
+      if (typeof reference !== "string" || !reference.trim()) {
         return res.status(400).json({
           error: "Payment reference is required.",
         });
@@ -506,9 +489,7 @@ app.post(
           .eq("user_id", user.id)
           .maybeSingle();
 
-      if (pendingError) {
-        throw pendingError;
-      }
+      if (pendingError) throw pendingError;
 
       if (!pending) {
         return res.status(404).json({
@@ -537,16 +518,15 @@ app.post(
       console.error("Payment verification error:", error);
 
       return res.status(400).json({
-        error:
-          "Payment could not be verified. Please try again.",
+        error: "Payment could not be verified. Please try again.",
       });
     }
   }
 );
 
-// --------------------------------------------------
+// ==================================================
 // RECOVER SUCCESSFUL PAYMENTS
-// --------------------------------------------------
+// ==================================================
 
 app.post(
   "/api/paystack/recover",
@@ -561,33 +541,24 @@ app.post(
         });
       }
 
-      const { data: pendingPayments, error } =
-        await supabase
-          .from("paystack_pending_payments")
-          .select("*")
-          .eq("user_id", user.id)
-          .eq("status", "pending")
-          .order("created_at", { ascending: false })
-          .limit(10);
+      const { data: pendingPayments, error } = await supabase
+        .from("paystack_pending_payments")
+        .select("*")
+        .eq("user_id", user.id)
+        .eq("status", "pending")
+        .order("created_at", { ascending: false })
+        .limit(10);
 
-      if (error) {
-        throw error;
-      }
+      if (error) throw error;
 
       let recovered = false;
 
       for (const pending of pendingPayments || []) {
         try {
-          const payment = await verifyWithPaystack(
-            pending.reference
-          );
+          const payment = await verifyWithPaystack(pending.reference);
 
           if (payment.status === "success") {
-            await activateVerifiedPayment(
-              payment,
-              pending
-            );
-
+            await activateVerifiedPayment(payment, pending);
             recovered = true;
             break;
           }
@@ -616,10 +587,9 @@ app.post(
   }
 );
 
-// --------------------------------------------------
+// ==================================================
 // PAYSTACK WEBHOOK
-// Keep the original raw body for signature checking.
-// --------------------------------------------------
+// ==================================================
 
 app.post(
   "/api/paystack/webhook",
@@ -635,10 +605,7 @@ app.post(
       }
 
       const expectedSignature = crypto
-        .createHmac(
-          "sha512",
-          process.env.PAYSTACK_SECRET_KEY
-        )
+        .createHmac("sha512", process.env.PAYSTACK_SECRET_KEY)
         .update(req.body)
         .digest("hex");
 
@@ -666,9 +633,7 @@ app.post(
       const reference = event.data?.reference;
 
       if (!reference) {
-        return res.status(200).json({
-          received: true,
-        });
+        return res.status(200).json({ received: true });
       }
 
       const payment = await verifyWithPaystack(reference);
@@ -679,15 +644,10 @@ app.post(
         .eq("reference", reference)
         .maybeSingle();
 
-      if (error) {
-        throw error;
-      }
+      if (error) throw error;
 
       if (!pending) {
-        console.error(
-          "Webhook pending payment not found:",
-          reference
-        );
+        console.error("Webhook pending payment not found:", reference);
 
         return res.status(404).json({
           error: "Pending payment not found.",
@@ -717,9 +677,9 @@ app.post(
   }
 );
 
-// --------------------------------------------------
+// ==================================================
 // PAYSTACK CALLBACK PAGE
-// --------------------------------------------------
+// ==================================================
 
 app.get("/api/paystack/callback", (req, res) => {
   res.send(`
@@ -746,11 +706,8 @@ app.get("/api/paystack/callback", (req, res) => {
 });
 
 // ==================================================
-// KENT STREAM AUTOMATIC TMDB CATALOGUE
+// TMDB CATALOGUE
 // ==================================================
-
-const TMDB_API_BASE = "https://api.themoviedb.org/3";
-const TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p";
 
 const TMDB_CACHE_TTL = 15 * 60 * 1000;
 const tmdbCache = new Map();
@@ -820,16 +777,6 @@ async function tmdbRequest(endpoint, params = {}) {
   return data;
 }
 
-function catalogPage(req) {
-  const page = Number.parseInt(req.query.page || "1", 10);
-
-  if (!Number.isInteger(page) || page < 1 || page > 500) {
-    return 1;
-  }
-
-  return page;
-}
-
 function formatCatalogItems(items, forcedType = null) {
   return (items || [])
     .filter((item) => {
@@ -866,27 +813,15 @@ function formatCatalogItems(items, forcedType = null) {
     });
 }
 
-function catalogError(res, error, label) {
-  console.error(`${label}:`, error);
-
-  return res.status(error.statusCode || 503).json({
-    success: false,
-    error: error.message || "Catalogue temporarily unavailable.",
-  });
-}
-
-// TRENDING MOVIES AND SERIES
+// TRENDING
 app.get("/api/catalog/trending", async (req, res) => {
   try {
     const window = req.query.window === "day" ? "day" : "week";
 
-    const data = await tmdbRequest(
-      `/trending/all/${window}`,
-      {
-        language: "en-US",
-        page: catalogPage(req),
-      }
-    );
+    const data = await tmdbRequest(`/trending/all/${window}`, {
+      language: "en-US",
+      page: getPage(req),
+    });
 
     return res.json({
       success: true,
@@ -895,7 +830,7 @@ app.get("/api/catalog/trending", async (req, res) => {
       results: formatCatalogItems(data.results),
     });
   } catch (error) {
-    return catalogError(res, error, "Trending error");
+    return sendError(res, error, "Trending error");
   }
 });
 
@@ -904,7 +839,7 @@ app.get("/api/catalog/movies/popular", async (req, res) => {
   try {
     const data = await tmdbRequest("/movie/popular", {
       language: "en-US",
-      page: catalogPage(req),
+      page: getPage(req),
     });
 
     return res.json({
@@ -914,16 +849,16 @@ app.get("/api/catalog/movies/popular", async (req, res) => {
       results: formatCatalogItems(data.results, "movie"),
     });
   } catch (error) {
-    return catalogError(res, error, "Popular movies error");
+    return sendError(res, error, "Popular movies error");
   }
 });
 
-// POPULAR TV SERIES
+// POPULAR TV
 app.get("/api/catalog/tv/popular", async (req, res) => {
   try {
     const data = await tmdbRequest("/tv/popular", {
       language: "en-US",
-      page: catalogPage(req),
+      page: getPage(req),
     });
 
     return res.json({
@@ -933,7 +868,7 @@ app.get("/api/catalog/tv/popular", async (req, res) => {
       results: formatCatalogItems(data.results, "tv"),
     });
   } catch (error) {
-    return catalogError(res, error, "Popular TV error");
+    return sendError(res, error, "Popular TV error");
   }
 });
 
@@ -942,7 +877,7 @@ app.get("/api/catalog/movies/upcoming", async (req, res) => {
   try {
     const data = await tmdbRequest("/movie/upcoming", {
       language: "en-US",
-      page: catalogPage(req),
+      page: getPage(req),
     });
 
     return res.json({
@@ -952,7 +887,7 @@ app.get("/api/catalog/movies/upcoming", async (req, res) => {
       results: formatCatalogItems(data.results, "movie"),
     });
   } catch (error) {
-    return catalogError(res, error, "Upcoming movies error");
+    return sendError(res, error, "Upcoming movies error");
   }
 });
 
@@ -978,7 +913,7 @@ app.get("/api/catalog/search", async (req, res) => {
     const data = await tmdbRequest("/search/multi", {
       query,
       language: "en-US",
-      page: catalogPage(req),
+      page: getPage(req),
       include_adult: false,
     });
 
@@ -989,11 +924,11 @@ app.get("/api/catalog/search", async (req, res) => {
       results: formatCatalogItems(data.results),
     });
   } catch (error) {
-    return catalogError(res, error, "Search error");
+    return sendError(res, error, "Search error");
   }
 });
 
-// MOVIE AND TV GENRES
+// GENRES
 app.get("/api/catalog/genres", async (req, res) => {
   try {
     const [movies, series] = await Promise.all([
@@ -1007,7 +942,7 @@ app.get("/api/catalog/genres", async (req, res) => {
       series: series.genres || [],
     });
   } catch (error) {
-    return catalogError(res, error, "Genres error");
+    return sendError(res, error, "Genres error");
   }
 });
 
@@ -1016,7 +951,7 @@ app.get("/api/catalog/movie/:id", async (req, res) => {
   try {
     const id = String(req.params.id);
 
-    if (!/^\d+$/.test(id)) {
+    if (!isValidPositiveNumber(id)) {
       return res.status(400).json({
         success: false,
         error: "Valid TMDB movie ID required.",
@@ -1046,16 +981,16 @@ app.get("/api/catalog/movie/:id", async (req, res) => {
       vidy_path: `/movie/${data.id}`,
     });
   } catch (error) {
-    return catalogError(res, error, "Movie details error");
+    return sendError(res, error, "Movie details error");
   }
 });
 
-// TV SERIES DETAILS
+// TV DETAILS
 app.get("/api/catalog/tv/:id", async (req, res) => {
   try {
     const id = String(req.params.id);
 
-    if (!/^\d+$/.test(id)) {
+    if (!isValidPositiveNumber(id)) {
       return res.status(400).json({
         success: false,
         error: "Valid TMDB TV ID required.",
@@ -1091,7 +1026,7 @@ app.get("/api/catalog/tv/:id", async (req, res) => {
       })),
     });
   } catch (error) {
-    return catalogError(res, error, "TV details error");
+    return sendError(res, error, "TV details error");
   }
 });
 
@@ -1101,7 +1036,10 @@ app.get("/api/catalog/tv/:id/season/:season", async (req, res) => {
     const id = String(req.params.id);
     const season = String(req.params.season);
 
-    if (!/^\d+$/.test(id) || !/^\d+$/.test(season)) {
+    if (
+      !isValidPositiveNumber(id) ||
+      !/^\d+$/.test(season)
+    ) {
       return res.status(400).json({
         success: false,
         error: "Valid TV ID and season number required.",
@@ -1134,25 +1072,112 @@ app.get("/api/catalog/tv/:id/season/:season", async (req, res) => {
       })),
     });
   } catch (error) {
-    return catalogError(res, error, "TV season error");
+    return sendError(res, error, "TV season error");
   }
 });
 
-// --------------------------------------------------
-// KENT STREAM LIVE TV API
-// --------------------------------------------------
+// ==================================================
+// VIDY PLAYBACK API
+// ==================================================
+
+// Generate Vidy player URL.
+// This does not proxy video data through Render.
+
+function buildVidyUrl(path) {
+  const url = new URL(path, VIDY_BASE_URL);
+
+  url.searchParams.set("color", VIDY_PLAYER_COLOR);
+  url.searchParams.set("autoplay", "false");
+
+  return url.toString();
+}
+
+// MOVIE PLAYER URL
+app.get("/api/playback/movie/:id", (req, res) => {
+  const id = String(req.params.id);
+
+  if (!isValidPositiveNumber(id)) {
+    return res.status(400).json({
+      success: false,
+      error: "A valid TMDB movie ID is required.",
+    });
+  }
+
+  const playerUrl = buildVidyUrl(`/movie/${id}`);
+
+  return res.json({
+    success: true,
+    provider: "vidy",
+    media_type: "movie",
+    tmdb_id: Number(id),
+    player_url: playerUrl,
+    embed_url: playerUrl,
+  });
+});
+
+// TV EPISODE PLAYER URL
+app.get(
+  "/api/playback/tv/:id/:season/:episode",
+  (req, res) => {
+    const id = String(req.params.id);
+    const season = String(req.params.season);
+    const episode = String(req.params.episode);
+
+    if (
+      !isValidPositiveNumber(id) ||
+      !/^\d+$/.test(season) ||
+      !isValidPositiveNumber(episode)
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: "Valid TMDB ID, season and episode are required.",
+      });
+    }
+
+    const playerUrl = buildVidyUrl(
+      `/tv/${id}/${season}/${episode}`
+    );
+
+    return res.json({
+      success: true,
+      provider: "vidy",
+      media_type: "tv",
+      tmdb_id: Number(id),
+      season: Number(season),
+      episode: Number(episode),
+      player_url: playerUrl,
+      embed_url: playerUrl,
+    });
+  }
+);
+
+// PLAYBACK ROUTE STATUS
+app.get("/api/playback/status", (req, res) => {
+  return res.json({
+    success: true,
+    provider: "vidy",
+    configured: true,
+    movie_endpoint: "/api/playback/movie/:id",
+    tv_endpoint: "/api/playback/tv/:id/:season/:episode",
+    note: "URL generation is configured. Actual video availability must be tested separately.",
+  });
+});
+
+// ==================================================
+// LIVE TV API
+// ==================================================
 
 app.use("/api/live-tv", require("./live_tv"));
 
-// --------------------------------------------------
+// ==================================================
 // START SERVER
-// --------------------------------------------------
+// ==================================================
 
 app.listen(PORT, "0.0.0.0", () => {
-  console.log(
-    `KENT STREAM API running on port ${PORT}`
-  );
+  console.log(`KENT STREAM API running on port ${PORT}`);
   console.log("Payment gateway: Paystack");
-  console.log("Live TV API: connected");
+  console.log("Supabase: configured when environment variables are set");
   console.log("TMDB catalogue: enabled when token is configured");
+  console.log("Vidy playback URL routes: enabled");
+  console.log("Live TV API: connected");
 });
